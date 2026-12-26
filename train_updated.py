@@ -23,19 +23,6 @@ from codontransformer2.eval.CT2_eval import (
 
 
 class OrganismPerJSONGenesDataset(IterableDataset):
-    """
-    Reads per-organism JSON files like:
-      {
-        "genome_id": "...",
-        "species": "...",
-        "test_gene_count": 173,
-        "genes": [{"protein_id": "...", "dna_sequence": "...", ...}, ...]
-      }
-
-    Yields samples compatible with the collator:
-      {"json": b'{"species": "...", "genome_id": "...", "protein_id": "...", "dna_sequence": "..."}'}
-    """
-
     def __init__(self, json_dir: str):
         super().__init__()
         self.json_dir = Path(json_dir)
@@ -54,7 +41,6 @@ class OrganismPerJSONGenesDataset(IterableDataset):
         else:
             worker_id, num_workers = info.id, info.num_workers
 
-        # partition files across workers deterministically
         files = self.files[worker_id::num_workers]
 
         for fp in files:
@@ -125,8 +111,8 @@ class TrainHarness(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         token_embeds = self.model.get_input_embeddings()(batch["input_ids"])
-        sp_vec = self.species_embed(batch["species_id"])  # [B,H]
-        token_embeds = token_embeds + sp_vec[:, None, :]  # [B,L,H]
+        sp_vec = self.species_embed(batch["species_id"])
+        token_embeds = token_embeds + sp_vec[:, None, :]
 
         out = self.model(
             inputs_embeds=token_embeds,
@@ -143,7 +129,6 @@ class TrainHarness(pl.LightningModule):
         return out.loss
 
     def on_validation_start(self):
-        # We use "validation" loop as "test-eval during training" (since you said: no val split)
         if self.species_counts is not None and self.buckets is None:
             self.buckets = build_species_buckets(
                 self.species_counts.to(self.device),
@@ -153,7 +138,6 @@ class TrainHarness(pl.LightningModule):
 
     @torch.no_grad()
     def validation_step(self, batch, batch_idx):
-        # Core metrics
         m = evaluate_mlm_batch(
             model=self.model,
             species_embed=self.species_embed,
@@ -165,7 +149,6 @@ class TrainHarness(pl.LightningModule):
         )
         self.log_dict(m, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True)
 
-        # Species shortcut diagnostics
         if self.hparams.do_species_ablations_every > 0 and (batch_idx % self.hparams.do_species_ablations_every == 0):
             ab = evaluate_species_ablations(
                 model=self.model,
@@ -228,7 +211,6 @@ class EpochCheckpoint(pl.Callback):
 def load_species_to_id(path: str) -> Dict[str, int]:
     with open(path, "r", encoding="utf-8") as f:
         m = json.load(f)
-    # ensure int
     return {str(k): int(v) for k, v in m.items()}
 
 
@@ -239,7 +221,6 @@ def main(args):
     pl.seed_everything(args.seed)
     torch.set_float32_matmul_precision("medium")
 
-    # Tokenizer
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_file=args.tokenizer_file,
         bos_token="[CLS]",
@@ -252,7 +233,6 @@ def main(args):
         max_len=args.max_length,
     )
 
-    # Model config
     config = ModernBertConfig(
         vocab_size=len(tokenizer),
         pad_token_id=tokenizer.pad_token_id,
@@ -263,25 +243,21 @@ def main(args):
     )
     model = ModernBertForMaskedLM(config=config)
 
-    # Species spaces
     n_real_species = args.num_organisms
     n_species_total = n_real_species + args.extra_organisms
 
     unknown_species_id = args.unknown_species_id
     if unknown_species_id < 0:
-        # Recommended: FIRST empty slot = n_real_species
         unknown_species_id = n_real_species
 
     if not (0 <= unknown_species_id < n_species_total):
         raise ValueError(f"unknown_species_id must be in [0,{n_species_total-1}], got {unknown_species_id}")
 
-    # Mapping
     species_to_id_path = args.species_to_id_path
     if species_to_id_path is None:
         species_to_id_path = os.path.join(args.dataroot, "species_to_id.json")
     species_to_id = load_species_to_id(species_to_id_path)
 
-    # Collator (same for train + test dataset)
     collator = MaskedTokenizerCollator(
         tokenizer,
         species_to_id=species_to_id,
@@ -293,9 +269,6 @@ def main(args):
         max_length=args.max_length,
     )
 
-    # ------------------------
-    # TRAIN: WebDataset shards
-    # ------------------------
     train_pattern = os.path.join(args.dataroot, args.shard_pattern)
     train_data = wds.WebDataset(
         train_pattern,
@@ -315,10 +288,6 @@ def main(args):
         pin_memory=pin_memory,
     )
 
-    # --------------------------------
-    # TEST (used as "val" during train)
-    # per-organism JSONs (not shards)
-    # --------------------------------
     test_loader = None
     if args.test_json_dir is not None:
         test_ds = OrganismPerJSONGenesDataset(args.test_json_dir)
@@ -331,7 +300,6 @@ def main(args):
             pin_memory=pin_memory,
         )
 
-    # Lightning module
     harness = TrainHarness(
         model=model,
         n_species_total=n_species_total,
@@ -351,7 +319,6 @@ def main(args):
     callbacks: List[pl.Callback] = []
     callbacks.append(EpochCheckpoint(args.save_interval, args.checkpoint_dir))
 
-    # If you run on MPS, deepspeed won't work; set strategy accordingly.
     strategy = args.strategy
     if args.accelerator == "mps" and strategy == "deepspeed":
         print("NOTE: accelerator=mps does not support deepspeed; switching strategy to 'auto'.")
@@ -375,7 +342,6 @@ def main(args):
         check_val_every_n_epoch=args.check_test_every_n_epoch,
     )
 
-    # Important: we pass test_loader as "val" loader so you get eval metrics during training
     if args.init_from_checkpoint is not None and args.resume_from_checkpoint is None:
         print(f"Loading model weights only from: {args.init_from_checkpoint}")
         ckpt = torch.load(args.init_from_checkpoint, map_location="cpu")
@@ -402,30 +368,25 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser("CodonTransformer2 training (test-eval during training)")
 
-    # Data
     p.add_argument("--dataroot", type=str, required=True)
     p.add_argument("--shard_pattern", type=str, default="shard-{000000..003863}.tar.gz")
     p.add_argument("--tokenizer_file", type=str, required=True)
     p.add_argument("--species_to_id_path", type=str, default=None)
 
-    # Test jsons (per-organism folder)
     p.add_argument("--test_json_dir", type=str, default=None, help="e.g. .../test_sets_by_organism")
     p.add_argument("--test_batch_size", type=int, default=None)
     p.add_argument("--limit_test_batches", type=int, default=200)
     p.add_argument("--check_test_every_n_epoch", type=int, default=1)
 
-    # Species space
     p.add_argument("--num_organisms", type=int, default=26678)
     p.add_argument("--extra_organisms", type=int, default=2000)
     p.add_argument("--unknown_species_id", type=int, default=-1, help="-1 => uses first empty slot (num_organisms)")
     p.add_argument("--species_counts_path", type=str, default=None, help="torch file with [S] train counts per species_id")
 
-    # Masking + species dropout
     p.add_argument("--mlm_probability", type=float, default=0.15)
     p.add_argument("--full_mask_probability", type=float, default=0.0, help="Probability that a sequence is fully amino-acid-masked for generation-style training.")
     p.add_argument("--species_dropout_prob", type=float, default=0.0)
 
-    # Model/training
     p.add_argument("--max_length", type=int, default=2048)
     p.add_argument("--attn_implementation", type=str, default="sdpa", help="flash_attention_2 | sdpa | eager")
 
@@ -443,31 +404,26 @@ if __name__ == "__main__":
     p.add_argument("--limit_train_batches", type=int, default=400_000)
     p.add_argument("--log_every_n_steps", type=int, default=10)
 
-    # Eval knobs
     p.add_argument("--eval_topk", type=int, default=5)
     p.add_argument("--synonym_topk", type=int, default=1)
     p.add_argument("--do_species_ablations_every", type=int, default=50)
     p.add_argument("--head_frac", type=float, default=0.10)
     p.add_argument("--tail_frac", type=float, default=0.50)
 
-    # Loader shuffle
     p.add_argument("--shardshuffle", type=int, default=0, help="0 disables shard shuffle; set e.g. 1000")
 
-    # Hardware
     p.add_argument("--accelerator", type=str, default="gpu", help="gpu | cpu | mps | auto")
     p.add_argument("--devices", type=int, default=1)
     p.add_argument("--num_nodes", type=int, default=1)
     p.add_argument("--strategy", type=str, default="deepspeed", help="deepspeed | ddp | auto")
     p.add_argument("--precision", type=str, default="bf16-mixed")
 
-    # Checkpointing
     p.add_argument("--checkpoint_dir", type=str, default=".")
     p.add_argument("--resume_from_checkpoint", type=str, default=None)
     p.add_argument("--init_from_checkpoint", type=str, default=None)
     p.add_argument("--eval_only", action="store_true")
     p.add_argument("--save_interval", type=int, default=1)
 
-    # Other
     p.add_argument("--seed", type=int, default=123)
 
     args = p.parse_args()

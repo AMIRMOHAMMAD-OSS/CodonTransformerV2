@@ -1,38 +1,3 @@
-"""Codon usage metrics for CodonTransformer-style evaluation.
-
-Implements:
-  1. Formal CSI
-     - CAI-style relative adaptiveness weights
-     - Reference source: species-wide codon usage table
-     - w_ij = f_ij / max_synonymous_frequency_for_amino_acid_i
-     - CSI = exp(mean(log(w_k)))
-
-  2. CAI
-     - Standard CAI formula
-     - Reference source: user-provided reference gene set
-       e.g. highly expressed genes, or CodonTransformer-style top-10%-CSI training genes
-     - w_ij = reference_count_ij / max_synonymous_reference_count_for_amino_acid_i
-     - CAI = exp(mean(log(w_k)))
-
-  3. %MinMax
-     - Local codon commonness/rarity profile
-     - Per codon:
-         +100 = most frequent synonymous codon
-            0 = average synonymous usage
-         -100 = rarest synonymous codon
-     - Then smooth with sliding window, default 18 codons.
-
-Input assumptions:
-  - DNA sequences are coding DNA sequences in-frame.
-  - Codon usage table has at least:
-        species, aa, codon, frequency
-  - Reference genes for CAI have at least:
-        species, dna
-    or equivalent column names can be passed.
-
-This file can be imported as a library or run as a CLI.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -72,12 +37,7 @@ for _codon, _aa in GENETIC_CODE.items():
         SYNONYMOUS_CODONS[_aa].append(_codon)
 
 
-# =============================================================================
-# Basic sequence utilities
-# =============================================================================
-
 def clean_dna(seq) -> str:
-    """Normalize a DNA/RNA sequence string."""
     if seq is None or pd.isna(seq):
         return ""
     return (
@@ -92,10 +52,6 @@ def clean_dna(seq) -> str:
 
 
 def iter_sense_codons(seq: str) -> Iterable[Tuple[str, str]]:
-    """
-    Yield (aa, codon) for valid sense codons only.
-    Ambiguous codons and stops are skipped.
-    """
     seq = clean_dna(seq)
 
     for i in range(0, len(seq) - 2, 3):
@@ -119,12 +75,7 @@ def geometric_mean_from_logs(logs: List[float]) -> float:
     return float(math.exp(sum(logs) / len(logs)))
 
 
-# =============================================================================
-# Codon table loading
-# =============================================================================
-
 def read_table(path: str | Path) -> pd.DataFrame:
-    """Read CSV or Parquet by suffix."""
     path = Path(path)
 
     if path.suffix.lower() == ".parquet":
@@ -140,10 +91,6 @@ def normalize_codon_frequency_table(
     codon_col: str = "codon",
     frequency_col: str = "frequency",
 ) -> pd.DataFrame:
-    """
-    Return a standardized codon frequency table with columns:
-      species, aa, codon, frequency
-    """
     needed = [species_col, aa_col, codon_col, frequency_col]
     missing = [c for c in needed if c not in codon_table.columns]
     if missing:
@@ -163,24 +110,9 @@ def normalize_codon_frequency_table(
     return out
 
 
-# =============================================================================
-# Formal CSI
-# =============================================================================
-
 def build_formal_csi_weights(
     codon_freq: pd.DataFrame,
 ) -> Dict[Tuple[str, str, str], float]:
-    """
-    Build formal CSI weights from species-wide codon frequencies.
-
-    For each species and amino acid:
-      w(species, aa, codon) = frequency(species, aa, codon)
-                               / max_frequency(species, aa)
-
-    This is the CodonTransformer-style CSI definition:
-      same relative adaptiveness formula as CAI,
-      but using species-wide codon usage as reference.
-    """
     codon_freq = normalize_codon_frequency_table(codon_freq)
 
     max_freq = (
@@ -207,12 +139,6 @@ def score_weight_geomean(
     species: str,
     weights: Dict[Tuple[str, str, str], float],
 ) -> Tuple[float, int, int]:
-    """
-    Generic geometric-mean scorer used by CSI and CAI.
-
-    Returns:
-      score, total_sense_codons, missing_weight_count
-    """
     species = str(species)
     logs: List[float] = []
     total = 0
@@ -236,18 +162,8 @@ def formal_csi(
     species: str,
     csi_weights: Dict[Tuple[str, str, str], float],
 ) -> Tuple[float, int, int]:
-    """
-    Formal CSI score for one sequence against its species-wide codon table.
-
-    Returns:
-      csi, total_sense_codons, missing_weight_count
-    """
     return score_weight_geomean(dna, species, csi_weights)
 
-
-# =============================================================================
-# CAI
-# =============================================================================
 
 def build_cai_weights_from_reference_genes(
     reference_genes: pd.DataFrame,
@@ -255,20 +171,6 @@ def build_cai_weights_from_reference_genes(
     dna_col: str = "dna",
     pseudocount: float = 1.0,
 ) -> Dict[Tuple[str, str, str], float]:
-    """
-    Build standard CAI weights from a reference gene set.
-
-    The reference can be:
-      - experimentally high-expression genes,
-      - ribosomal genes,
-      - CodonTransformer-style top-10%-CSI training genes.
-
-    For each species and amino acid:
-      count_ij = count of codon j in reference genes
-      w_ij = count_ij / max_synonymous_count_i
-
-    Pseudocount avoids zero weights when the reference set is small.
-    """
     if species_col not in reference_genes.columns:
         raise ValueError(f"reference_genes missing species column: {species_col}")
     if dna_col not in reference_genes.columns:
@@ -282,26 +184,22 @@ def build_cai_weights_from_reference_genes(
 
     counts: Dict[Tuple[str, str, str], float] = defaultdict(float)
 
-    # Initialize with pseudocount.
     for species in species_set:
         for aa, codons in SYNONYMOUS_CODONS.items():
             for codon in codons:
                 counts[(species, aa, codon)] += float(pseudocount)
 
-    # Count reference codons.
     for r in ref.itertuples(index=False):
         species = str(r.species)
         for aa, codon in iter_sense_codons(r.dna):
             counts[(species, aa, codon)] += 1.0
 
-    # Find max count per species/amino acid.
     max_by_species_aa: Dict[Tuple[str, str], float] = defaultdict(float)
 
     for (species, aa, codon), count in counts.items():
         if count > max_by_species_aa[(species, aa)]:
             max_by_species_aa[(species, aa)] = count
 
-    # Relative adaptiveness weights.
     weights: Dict[Tuple[str, str, str], float] = {}
 
     for key, count in counts.items():
@@ -319,18 +217,8 @@ def cai(
     species: str,
     cai_weights: Dict[Tuple[str, str, str], float],
 ) -> Tuple[float, int, int]:
-    """
-    Standard CAI score for one sequence against a reference gene set.
-
-    Returns:
-      cai, total_sense_codons, missing_weight_count
-    """
     return score_weight_geomean(dna, species, cai_weights)
 
-
-# =============================================================================
-# Top-10%-CSI training reference construction
-# =============================================================================
 
 def select_top_fraction_by_csi(
     genes: pd.DataFrame,
@@ -339,14 +227,6 @@ def select_top_fraction_by_csi(
     dna_col: str = "dna",
     top_frac: float = 0.10,
 ) -> pd.DataFrame:
-    """
-    Select top fraction of genes per species by formal CSI.
-
-    This is useful for CodonTransformer-style CAI:
-      1. Score training/reference genes by formal CSI.
-      2. Select top 10% per species.
-      3. Build CAI weights from those genes.
-    """
     if not 0 < top_frac <= 1:
         raise ValueError("top_frac must be in (0, 1].")
 
@@ -388,24 +268,12 @@ def select_top_fraction_by_csi(
     return pd.concat(selected, ignore_index=True)
 
 
-# =============================================================================
-# %MinMax
-# =============================================================================
-
 def build_minmax_tables(
     codon_freq: pd.DataFrame,
 ) -> Tuple[
     Dict[Tuple[str, str, str], float],
     Dict[Tuple[str, str], Dict[str, float]],
 ]:
-    """
-    Build lookup tables for %MinMax.
-
-    For each species/amino acid:
-      min = rarest synonymous codon frequency
-      max = most common synonymous codon frequency
-      mean = average synonymous codon frequency
-    """
     codon_freq = normalize_codon_frequency_table(codon_freq)
 
     freq_lookup: Dict[Tuple[str, str, str], float] = {}
@@ -440,13 +308,6 @@ def minmax_codon_score(
     freq_lookup: Dict[Tuple[str, str, str], float],
     stat_lookup: Dict[Tuple[str, str], Dict[str, float]],
 ) -> Optional[float]:
-    """
-    Per-codon %MinMax score.
-
-    +100 = most frequent synonymous codon
-       0 = average synonymous usage
-    -100 = rarest synonymous codon
-    """
     species = str(species)
     codon = str(codon).upper().replace("U", "T")
 
@@ -460,7 +321,6 @@ def minmax_codon_score(
     mx = float(st["max"])
     avg = float(st["mean"])
 
-    # Single-codon amino acids or degenerate cases are neutral.
     if int(st["count"]) <= 1 or mx == mn:
         return 0.0
 
@@ -483,12 +343,6 @@ def minmax_raw_scores(
     freq_lookup: Dict[Tuple[str, str, str], float],
     stat_lookup: Dict[Tuple[str, str], Dict[str, float]],
 ) -> Tuple[np.ndarray, int, int]:
-    """
-    Return raw per-codon %MinMax scores before sliding-window smoothing.
-
-    Returns:
-      raw_scores, total_sense_codons, missing_score_count
-    """
     scores: List[float] = []
     total = 0
     missing = 0
@@ -507,11 +361,6 @@ def minmax_raw_scores(
 
 
 def rolling_mean(x: np.ndarray, window: int = 18) -> np.ndarray:
-    """
-    Sliding-window mean.
-
-    If sequence is shorter than window, return a single mean point.
-    """
     if len(x) == 0:
         return np.asarray([], dtype=np.float32)
 
@@ -529,12 +378,6 @@ def minmax_profile(
     stat_lookup: Dict[Tuple[str, str], Dict[str, float]],
     window: int = 18,
 ) -> Tuple[np.ndarray, np.ndarray, int, int]:
-    """
-    Compute raw and window-smoothed %MinMax profile.
-
-    Returns:
-      raw_scores, profile, total_sense_codons, missing_score_count
-    """
     raw, total, missing = minmax_raw_scores(dna, species, freq_lookup, stat_lookup)
     profile = rolling_mean(raw, window=window)
     return raw, profile, total, missing
@@ -563,18 +406,6 @@ def compare_minmax_profiles(
     stat_lookup: Dict[Tuple[str, str], Dict[str, float]],
     window: int = 18,
 ) -> Dict[str, float]:
-    """
-    Compare predicted %MinMax profile against native profile.
-
-    Returns:
-      native_minmax_mean
-      pred_minmax_mean
-      abs_mean_minmax_diff
-      profile_mae
-      profile_rmse
-      profile_corr
-      missing fractions
-    """
     native_raw, native_profile, native_total, native_missing = minmax_profile(
         native_dna, species, freq_lookup, stat_lookup, window=window
     )
@@ -617,20 +448,7 @@ def compare_minmax_profiles(
     }
 
 
-# =============================================================================
-# CLI
-# =============================================================================
-
 def cli_score_predictions(args: argparse.Namespace) -> None:
-    """
-    Score a prediction CSV with CSI, optional CAI, and optional MinMax.
-
-    Required prediction columns:
-      model, species, pred_dna
-
-    Required for MinMax comparison:
-      native_dna
-    """
     pred = read_table(args.predictions)
     codon_freq = read_table(args.codon_table)
 

@@ -6,32 +6,6 @@ from codontransformer2.dataset.constants import SYNONYMOUS_CODONS, TOKEN2MASK
 
 
 class MaskedTokenizerCollator:
-    """
-    Final CT2 collator.
-
-    Input JSON expected:
-      {
-        "species": "...",
-        "dna_sequence": "...",
-        "protein_sequence": "..."
-      }
-
-    Converts:
-      DNA + protein -> lowercase aa_codon tokens
-
-    Example:
-      ATG + M -> m_atg
-      GAT + D -> d_gat
-      TAA + * -> __taa
-
-    Supports:
-      - MLM masking
-      - amino-acid mask replacement via TOKEN2MASK
-      - random synonymous codon replacement
-      - species_id mapping
-      - species dropout
-    """
-
     def __init__(
         self,
         tokenizer,
@@ -47,7 +21,6 @@ class MaskedTokenizerCollator:
     ):
         self.tokenizer = tokenizer
 
-        # Ensure special tokens are registered, even if tokenizer JSON only has them in vocab.
         self.tokenizer.add_special_tokens({
             "unk_token": "[UNK]",
             "cls_token": "[CLS]",
@@ -147,7 +120,6 @@ class MaskedTokenizerCollator:
                 if token in self.vocab:
                     toks.append(token)
         else:
-            # Fallback only. This will likely produce [UNK] unless tokenizer has raw codons.
             for i in range(0, len(dna), 3):
                 token = dna[i : i + 3].lower()
                 if token in self.vocab:
@@ -210,9 +182,6 @@ class MaskedTokenizerCollator:
 
         selected = torch.bernoulli(prob).bool()
 
-        # Stage 5 option:
-        # With probability full_mask_probability, convert an entire sequence into
-        # generation-style input: amino-acid mask tokens everywhere, labels everywhere.
         if self.full_mask_probability > 0.0:
             full_rows = torch.bernoulli(
                 torch.full((inputs.shape[0], 1), self.full_mask_probability, dtype=torch.float)
@@ -223,16 +192,13 @@ class MaskedTokenizerCollator:
 
         selected = selected | full_selected
 
-        # Full-mask rows should use amino-acid-specific mask tokens, not [MASK]/random.
         inputs[full_selected] = self.token2mask_tensor[inputs[full_selected]]
 
         normal_selected = selected & ~full_selected
 
-        # 80% of normal MLM selections -> amino-acid mask token
         replaced = torch.bernoulli(torch.full(inputs.shape, 0.8)).bool() & normal_selected
         inputs[replaced] = self.token2mask_tensor[inputs[replaced]]
 
-        # 10% of normal MLM selections -> [MASK]
         mask_token = (
             torch.bernoulli(torch.full(inputs.shape, 0.5)).bool()
             & normal_selected
@@ -240,7 +206,6 @@ class MaskedTokenizerCollator:
         )
         inputs[mask_token] = self.mask_token_id
 
-        # 5% of normal MLM selections -> random synonymous codon
         random_synonym_mask = (
             torch.bernoulli(torch.full(inputs.shape, 0.5)).bool()
             & normal_selected

@@ -7,21 +7,10 @@ import webdataset as wds
 
 
 def jsonl_to_wds(input_file, output_dir, shard_size=2048):
-    """
-    Convert a JSONL file to WebDataset format.
-
-    Args:
-        input_file: Path to the input JSONL file
-        output_dir: Directory to save the WebDataset shards
-        shard_size: Number of samples per shard
-    """
-    # Create output directory if it doesn't exist.
     os.makedirs(output_dir, exist_ok=True)
 
-    # Create pattern for output shards.
     output_pattern = os.path.join(output_dir, "shard-%06d.tar")
 
-    # Open the sink for writing WebDataset shards
     with wds.ShardWriter(output_pattern, maxcount=shard_size) as sink:
         with open(input_file) as f:
             for i, line in enumerate(f):

@@ -9,11 +9,11 @@ IGNORE_INDEX = -100
 
 @torch.no_grad()
 def masked_topk_accuracy(logits: torch.Tensor,labels: torch.Tensor,k: int = 1,ignore_index: int = IGNORE_INDEX,) -> torch.Tensor:
-    mask = labels.ne(ignore_index)  # [B,L]
+    mask = labels.ne(ignore_index)
     denom = mask.sum().clamp_min(1).to(logits.dtype)
-    topk = logits.topk(k, dim=-1).indices  # [B,L,K]
-    gold = labels.unsqueeze(-1)            # [B,L,1]
-    correct = (topk == gold).any(dim=-1) & mask  # [B,L]
+    topk = logits.topk(k, dim=-1).indices
+    gold = labels.unsqueeze(-1)
+    correct = (topk == gold).any(dim=-1) & mask
     return correct.sum().to(logits.dtype) / denom
 
 
@@ -61,9 +61,9 @@ def masked_synonymous_accuracy(
 
 @dataclass
 class SpeciesBuckets:
-    head: torch.Tensor  # [S] bool
-    mid: torch.Tensor   # [S] bool
-    tail: torch.Tensor  # [S] bool
+    head: torch.Tensor
+    mid: torch.Tensor
+    tail: torch.Tensor
 
 
 def build_species_buckets(species_counts: torch.Tensor,head_frac: float = 0.10, tail_frac: float = 0.50,) -> SpeciesBuckets:
@@ -87,9 +87,9 @@ def forward_with_species_conditioning(model,species_embed: torch.nn.Embedding,ba
     input_ids = batch["input_ids"]
     attn = batch["attention_mask"]
     labels = batch["labels"]
-    token_embeds = model.get_input_embeddings()(input_ids)  # [B,L,H]
-    sp = species_embed(species_ids)                         # [B,H]
-    token_embeds = token_embeds + sp[:, None, :]            # [B,L,H]
+    token_embeds = model.get_input_embeddings()(input_ids)
+    sp = species_embed(species_ids)
+    token_embeds = token_embeds + sp[:, None, :]
     out = model(inputs_embeds=token_embeds, attention_mask=attn, labels=labels)
     return out.loss, out.logits
 
@@ -115,12 +115,9 @@ def evaluate_species_ablations(model,species_embed: torch.nn.Embedding,batch: Di
     labels = batch["labels"]
     B = batch["species_id"].shape[0]
     device = batch["species_id"].device
-    # correct
     loss_c, logits_c = forward_with_species_conditioning(model, species_embed, batch, batch["species_id"])
-    # unknown
     unk_ids = torch.full((B,), int(unknown_species_id), device=device, dtype=torch.long)
     loss_u, logits_u = forward_with_species_conditioning(model, species_embed, batch, unk_ids)
-    # wrong (shuffle)
     perm = torch.randperm(B, device=device)
     wrong_ids = batch["species_id"][perm]
     loss_w, logits_w = forward_with_species_conditioning(model, species_embed, batch, wrong_ids)
@@ -145,7 +142,7 @@ def evaluate_species_ablations(model,species_embed: torch.nn.Embedding,batch: Di
 def evaluate_tail_buckets(model,species_embed: torch.nn.Embedding,batch: Dict[str, torch.Tensor],buckets: SpeciesBuckets,*,topk: int = 5,prefix: str = "test",) -> Dict[str, torch.Tensor]:
     loss, logits = forward_with_species_conditioning(model, species_embed, batch, batch["species_id"])
     labels = batch["labels"]
-    species_ids = batch["species_id"]  # [B]
+    species_ids = batch["species_id"]
     device = labels.device
     metrics: Dict[str, torch.Tensor] = {}
 
